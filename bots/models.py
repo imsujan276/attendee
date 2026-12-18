@@ -11,7 +11,7 @@ from datetime import timedelta
 
 from concurrency.exceptions import RecordModifiedError
 from concurrency.fields import IntegerVersionField
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.storage import Storage, storages
@@ -23,6 +23,7 @@ from django.utils.crypto import get_random_string
 
 from accounts.models import Organization, User, UserRole
 from bots.bot_pod_creator.bot_pod_spec import BotPodSpecType
+from bots.credentials_encryption_utils import decrypt_credentials, encrypt_credentials
 from bots.storage import StorageAlias, download_blob_from_remote_storage, remote_storage_url
 from bots.webhook_utils import trigger_webhook
 
@@ -136,17 +137,15 @@ class GoogleMeetBotLogin(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def save(self, *args, **kwargs):
@@ -258,17 +257,15 @@ class BotLogin(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def save(self, *args, **kwargs):
@@ -313,17 +310,65 @@ class ZoomOAuthApp(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
+        return json.loads(decrypted_data.decode())
+
+    def save(self, *args, **kwargs):
+        if not self.object_id:
+            # Generate a random 16-character string
+            random_string = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
+            self.object_id = f"{self.OBJECT_ID_PREFIX}{random_string}"
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.project.name} - {self.object_id} - {self.client_id}"
+
+
+class WebexServiceApp(models.Model):
+    OBJECT_ID_PREFIX = "wsa_"
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="webex_service_apps")
+    object_id = models.CharField(max_length=32, unique=True, editable=False)
+
+    _encrypted_data = models.BinaryField(
+        null=True,
+        editable=False,  # Prevents editing through admin/forms
+    )
+    client_id = models.CharField(max_length=255)
+    service_app_id = models.CharField(max_length=255)
+    org_id = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    # When the tokens were last issued or refreshed. None until the Service App is authorized.
+    tokens_refreshed_at = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def client_secret(self):
+        return self.get_credentials().get("client_secret")
+
+    @property
+    def refresh_token(self):
+        return self.get_credentials().get("refresh_token")
+
+    def set_credentials(self, credentials_dict):
+        """Encrypt and save credentials"""
+        json_data = json.dumps(credentials_dict)
+        self._encrypted_data = encrypt_credentials(json_data.encode())
+        self.save()
+
+    def get_credentials(self):
+        """Decrypt and return credentials"""
+        if not self._encrypted_data:
+            return None
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def save(self, *args, **kwargs):
@@ -382,17 +427,15 @@ class ZoomOAuthConnection(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def save(self, *args, **kwargs):
@@ -484,17 +527,15 @@ class Calendar(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def save(self, *args, **kwargs):
@@ -613,6 +654,7 @@ class MeetingTypes(models.TextChoices):
     ZOOM = "zoom"
     GOOGLE_MEET = "google_meet"
     TEAMS = "teams"
+    WEBEX = "webex"
 
 
 class BotStates(models.IntegerChoices):
@@ -855,6 +897,26 @@ class TranscriptionSettings:
     # When true, the per-participant audio is transcribed in one pass after the meeting ends instead of utterance by utterance during the meeting
     def transcribe_after_meeting(self):
         return "elevenlabs" in self._settings and self.elevenlabs_transcription_timing() == ElevenLabsTranscriptionTimings.AFTER_MEETING
+
+    def elevenlabs_keyterms(self):
+        return self._settings.get("elevenlabs", {}).get("keyterms", None)
+
+    def elevenlabs_diarize(self):
+        return self._settings.get("elevenlabs", {}).get("diarize", None)
+
+    def elevenlabs_num_speakers(self):
+        return self._settings.get("elevenlabs", {}).get("num_speakers", None)
+
+    def elevenlabs_diarization_threshold(self):
+        return self._settings.get("elevenlabs", {}).get("diarization_threshold", None)
+
+    def elevenlabs_base_url(self):
+        if os.getenv("ELEVENLABS_BASE_URL"):
+            return os.getenv("ELEVENLABS_BASE_URL")
+        use_eu_server = self._settings.get("elevenlabs", {}).get("use_eu_server", False)
+        if use_eu_server:
+            return "https://api.eu.residency.elevenlabs.io"
+        return "https://api.elevenlabs.io"
 
     def custom_async_additional_props(self):
         return self._settings.get("custom_async", {})
@@ -1111,6 +1173,11 @@ class Bot(models.Model):
     def k8s_pod_cmd(self):
         return ["python", "manage.py", "run_bot", "--botid", str(self.id)]
 
+    def meeting_type(self):
+        from bots.meeting_url_utils import meeting_type_from_url
+
+        return meeting_type_from_url(self.meeting_url)
+
     def cpu_request(self):
         from bots.meeting_url_utils import meeting_type_from_url
 
@@ -1119,6 +1186,7 @@ class Bot(models.Model):
             MeetingTypes.GOOGLE_MEET: "GOOGLE_MEET",
             MeetingTypes.TEAMS: "TEAMS",
             MeetingTypes.ZOOM: "ZOOM",
+            MeetingTypes.WEBEX: "WEBEX",
         }.get(bot_meeting_type, "UNKNOWN")
 
         recording_mode_env_var_substring = {
@@ -1964,6 +2032,11 @@ class BotEventManager:
         return state == BotStates.JOINED_RECORDING or state == BotStates.JOINED_NOT_RECORDING or state == BotStates.JOINED_RECORDING_PERMISSION_DENIED or state == BotStates.JOINED_RECORDING_PAUSED
 
     @classmethod
+    def is_state_that_can_capture_per_participant_video_snapshot(cls, state: int):
+        # Frames are only captured while the bot is actively recording, same as the per participant video websocket
+        return state == BotStates.JOINED_RECORDING
+
+    @classmethod
     def is_state_that_can_pause_recording(cls, state: int):
         valid_from_states = cls.VALID_TRANSITIONS[BotEventTypes.RECORDING_PAUSED]["from"]
         if not isinstance(valid_from_states, (list, tuple)):
@@ -2294,6 +2367,8 @@ class BotLogEntryTypes(models.IntegerChoices):
     UNCATEGORIZED = 0, "Uncategorized"
     COULD_NOT_ENABLE_CLOSED_CAPTIONS = 1, "Could not enable closed captions"
     WEBINAR_PANELIST_PROMOTION = 2, "Webinar panelist promotion"
+    AUTO_LEAVE_SILENCE_PENDING = 3, "Auto leave silence pending"
+    PER_PARTICIPANT_AUDIO_CAPTURE_FAILURE = 4, "Per-participant audio capture failure"
 
     @classmethod
     def type_to_api_code(cls, value):
@@ -2302,6 +2377,8 @@ class BotLogEntryTypes(models.IntegerChoices):
             cls.UNCATEGORIZED: "uncategorized",
             cls.COULD_NOT_ENABLE_CLOSED_CAPTIONS: "could_not_enable_closed_captions",
             cls.WEBINAR_PANELIST_PROMOTION: "webinar_panelist_promotion",
+            cls.AUTO_LEAVE_SILENCE_PENDING: "auto_leave_silence_pending",
+            cls.PER_PARTICIPANT_AUDIO_CAPTURE_FAILURE: "per_participant_audio_capture_failure",
         }
         return mapping.get(value)
 
@@ -2496,6 +2573,7 @@ class TranscriptionProviders(models.IntegerChoices):
     KYUTAI = 8, "Kyutai"
     CUSTOM_ASYNC = 9, "Custom Async"
     CUSTOM_ASYNC_V2 = 10, "Custom Async v2"
+    NO_TRANSCRIPTION = 11, "No Transcription"
 
 
 class RecordingStorage(Storage):
@@ -2778,6 +2856,7 @@ class TranscriptionFailureReasons(models.TextChoices):
     TRANSCRIPTION_REQUEST_FAILED = "transcription_request_failed"
     TIMED_OUT = "timed_out"
     INTERNAL_ERROR = "internal_error"
+    THIRD_PARTY_TRANSCRIPTION_JOB_FAILED = "third_party_transcription_job_failed"
     # This reason applies to the transcription operation as a whole, not a specific utterance
     UTTERANCES_STILL_IN_PROGRESS_WHEN_RECORDING_TERMINATED = "utterances_still_in_progress_when_recording_terminated"
     UTTERANCES_STILL_IN_PROGRESS_WHEN_TRANSCRIPTION_TERMINATED = "utterances_still_in_progress_when_transcription_terminated"
@@ -3015,6 +3094,39 @@ class Utterance(models.Model):
         return self.recording.transcription_provider
 
 
+class ThirdPartyTranscriptionJobStates(models.IntegerChoices):
+    PENDING = 1, "Pending"
+    COMPLETE = 2, "Complete"
+    FAILED = 3, "Failed"
+
+
+class ThirdPartyTranscriptionJob(models.Model):
+    """
+    A transcription submitted to a provider that runs it in the background and is polled for the result.
+    Kept so a retry can resume polling instead of submitting (and paying for) the audio again.
+    Covers one utterance, or every utterance of a group transcribed together.
+    """
+
+    recording = models.ForeignKey(Recording, on_delete=models.CASCADE, related_name="third_party_transcription_jobs")
+    utterances = models.ManyToManyField(Utterance, related_name="third_party_transcription_jobs")
+    provider = models.IntegerField(choices=TranscriptionProviders.choices)
+    provider_job_id = models.CharField(max_length=255)
+    # Provider-specific data needed to retrieve the result, e.g. ElevenLabs' transcription_id
+    provider_job_data = models.JSONField(default=dict)
+    state = models.IntegerField(choices=ThirdPartyTranscriptionJobStates.choices, default=ThirdPartyTranscriptionJobStates.PENDING)
+    failure_data = models.JSONField(null=True, default=None)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "provider_job_id"], name="unique_third_party_transcription_job_provider_job_id"),
+        ]
+
+    def __str__(self):
+        return f"Third party transcription job {self.provider_job_id} - {self.get_state_display()}"
+
+
 class Credentials(models.Model):
     class CredentialTypes(models.IntegerChoices):
         DEEPGRAM = 1, "Deepgram"
@@ -3047,17 +3159,15 @@ class Credentials(models.Model):
 
     def set_credentials(self, credentials_dict):
         """Encrypt and save credentials"""
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
         json_data = json.dumps(credentials_dict)
-        self._encrypted_data = f.encrypt(json_data.encode())
+        self._encrypted_data = encrypt_credentials(json_data.encode())
         self.save()
 
     def get_credentials(self):
         """Decrypt and return credentials"""
         if not self._encrypted_data:
             return None
-        f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-        decrypted_data = f.decrypt(bytes(self._encrypted_data))
+        decrypted_data = decrypt_credentials(self._encrypted_data)
         return json.loads(decrypted_data.decode())
 
     def __str__(self):
@@ -3262,6 +3372,16 @@ class BotMediaRequestManager:
         media_request.state = BotMediaRequestStates.DROPPED
         media_request.save()
 
+    @classmethod
+    def set_media_request_enqueued(cls, media_request: BotMediaRequest):
+        if media_request.state == BotMediaRequestStates.ENQUEUED:
+            return
+        if media_request.state != BotMediaRequestStates.FINISHED:
+            raise ValueError(f"Invalid state transition. Media request {media_request.id} is in state {media_request.get_state_display()}")
+
+        media_request.state = BotMediaRequestStates.ENQUEUED
+        media_request.save()
+
 
 class BotChatMessageRequestStates(models.IntegerChoices):
     ENQUEUED = 1, "Enqueued"
@@ -3295,6 +3415,10 @@ class BotChatMessageRequest(models.Model):
     sent_at_timestamp_ms = models.BigIntegerField(null=True, blank=True)
     failure_data = models.JSONField(null=True, default=None)
 
+    @property
+    def thread_id(self):
+        return (self.additional_data or {}).get("thread_id")
+
 
 class BotChatMessageRequestManager:
     @classmethod
@@ -3316,6 +3440,45 @@ class BotChatMessageRequestManager:
             raise ValueError(f"Invalid state transition. Chat message request {chat_message_request.id} is in state {chat_message_request.get_state_display()}")
         chat_message_request.state = BotChatMessageRequestStates.FAILED
         chat_message_request.save()
+
+
+class BotChatMessageReactionActions(models.TextChoices):
+    ADD = "add"
+    REMOVE = "remove"
+
+
+class BotChatMessageReactionRequest(models.Model):
+    bot = models.ForeignKey(Bot, on_delete=models.CASCADE, related_name="chat_message_reaction_requests")
+    chat_message = models.ForeignKey("ChatMessage", on_delete=models.CASCADE, related_name="reaction_requests")
+
+    emoji = models.CharField(max_length=64, null=False)
+    # Used instead of emoji in meetings that limit chat reactions to a few emoji, when emoji isn't one of them
+    fallback_emoji = models.CharField(max_length=64, null=True, blank=True)
+    action = models.CharField(choices=BotChatMessageReactionActions.choices, default=BotChatMessageReactionActions.ADD, null=False)
+
+    state = models.IntegerField(
+        choices=BotChatMessageRequestStates.choices,
+        default=BotChatMessageRequestStates.ENQUEUED,
+        null=False,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    sent_at_timestamp_ms = models.BigIntegerField(null=True, blank=True)
+    failure_data = models.JSONField(null=True, default=None)
+
+
+class BotChatMessageReactionRequestManager:
+    @classmethod
+    def set_chat_message_reaction_request_sent(cls, reaction_request: BotChatMessageReactionRequest):
+        if reaction_request.state == BotChatMessageRequestStates.SENT:
+            return
+        if reaction_request.state != BotChatMessageRequestStates.ENQUEUED:
+            raise ValueError(f"Invalid state transition. Chat message reaction request {reaction_request.id} is in state {reaction_request.get_state_display()}")
+
+        reaction_request.state = BotChatMessageRequestStates.SENT
+        reaction_request.sent_at_timestamp_ms = int(timezone.now().timestamp() * 1000)
+        reaction_request.save()
 
 
 class BotDebugScreenshotStorage(Storage):
@@ -3379,9 +3542,7 @@ class WebhookSecret(models.Model):
         if not self._secret:
             return None
         try:
-            f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-            decrypted_data = f.decrypt(bytes(self._secret))
-            return decrypted_data
+            return decrypt_credentials(self._secret)
         except (InvalidToken, ValueError):
             return None
 
@@ -3389,8 +3550,7 @@ class WebhookSecret(models.Model):
         # Only generate a secret if this is a new object (not yet saved to DB)
         if not self.pk and not self._secret:
             secret = secrets.token_bytes(32)
-            f = Fernet(settings.CREDENTIALS_ENCRYPTION_KEY)
-            self._secret = f.encrypt(secret)
+            self._secret = encrypt_credentials(secret)
         super().save(*args, **kwargs)
 
 
@@ -3512,6 +3672,13 @@ class ChatMessage(models.Model):
     OBJECT_ID_PREFIX = "msg_"
     object_id = models.CharField(max_length=32, unique=True, editable=False)
     source_uuid = models.CharField(max_length=255, null=True, unique=True)
+
+    @property
+    def platform_message_uuid(self):
+        # source_uuid is "<recording object_id>-<the meeting platform's message id>" and recording object_ids don't contain dashes
+        if not self.source_uuid or "-" not in self.source_uuid:
+            return None
+        return self.source_uuid.split("-", 1)[1]
 
     def save(self, *args, **kwargs):
         if not self.object_id:

@@ -19,11 +19,13 @@ from drf_spectacular.utils import (
 from rest_framework import serializers
 
 from .automatic_leave_configuration import AutomaticLeaveConfiguration
+from .bot_launchers import primary_launcher
 from .bot_pod_creator.bot_pod_creator import fetch_bot_pod_spec
 from .models import (
     AsyncTranscription,
     AsyncTranscriptionStates,
     Bot,
+    BotChatMessageReactionActions,
     BotChatMessageToOptions,
     BotEventSubTypes,
     BotEventTypes,
@@ -259,6 +261,10 @@ BOT_IMAGE_SCHEMA = {
 TRANSCRIPTION_SETTINGS_SCHEMA = {
     "type": "object",
     "properties": {
+        "enabled": {
+            "type": "boolean",
+            "description": "Set to false to disable transcription. Defaults to true.",
+        },
         "deepgram": {
             "type": "object",
             "properties": {
@@ -491,15 +497,26 @@ TRANSCRIPTION_SETTINGS_SCHEMA = {
                     "description": "An ISO-639-1 or ISO-639-3 language_code corresponding to the language of the audio file.",
                     "enum": get_elevenlabs_language_codes(),
                 },
-                "tag_audio_events": {"type": "boolean", "description": "Whether to tag audio events like 'laughter' in the transcription."},
+                "tag_audio_events": {"type": "boolean", "description": "Whether to tag audio events like 'laughter' in the transcription. Audio events are not included in the transcript's words."},
                 "no_verbatim": {"type": "boolean", "description": "Whether to remove filler words, false starts and non-speech sounds from the transcription. Only supported by scribe_v2."},
                 "transcription_timing": {
                     "type": "string",
                     "enum": ["live", "after_meeting"],
                     "description": "When to transcribe. 'live' (the default) transcribes each utterance during the meeting. 'after_meeting' transcribes all the audio together once the meeting ends, which is more accurate when the language is detected automatically, but no transcript is available until then.",
                 },
+                "keyterms": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 49, "pattern": "^\\s*[^<>{}\\[\\]\\\\\\s]+(\\s+[^<>{}\\[\\]\\\\\\s]+){0,4}\\s*$"},
+                    "maxItems": 1000,
+                    "description": "A list of keyterms to bias the transcription towards. At most 1000 keyterms, each less than 50 characters and at most 5 words, without the characters < > { } [ ] \\. Supported by Scribe v2 models. ElevenLabs charges extra for keyterms. See here for details: https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/keyterm-prompting",
+                },
+                "diarize": {"type": "boolean", "description": "Whether to annotate which speaker is currently talking in the uploaded file. Only needed if multiple people are speaking into a single microphone."},
+                "num_speakers": {"type": "integer", "minimum": 1, "maximum": 32, "description": "The maximum amount of speakers talking in the uploaded file. Can help with predicting who speaks when. Defaults to the maximum the model supports."},
+                "diarization_threshold": {"type": "number", "minimum": 0.1, "maximum": 0.4, "description": "Diarization threshold to apply during speaker diarization. A higher value predicts fewer speakers. Can only be set when diarize is true and num_speakers is not set. Defaults to a model-based threshold (usually 0.22)."},
+                "use_eu_server": {"type": "boolean", "description": "Whether to use ElevenLabs' EU data residency server (api.eu.residency.elevenlabs.io). This is an ElevenLabs Enterprise feature and needs an API key from the EU workspace. Defaults to false."},
             },
             "required": ["model_id"],
+            "dependentSchemas": {"diarization_threshold": {"properties": {"diarize": {"const": True}}, "required": ["diarize"], "not": {"required": ["num_speakers"]}}},
             "additionalProperties": False,
         },
         "kyutai": {
@@ -634,8 +651,8 @@ class BotValidationMixin:
         if view not in [RecordingViews.SPEAKER_VIEW, RecordingViews.GALLERY_VIEW, RecordingViews.SPEAKER_VIEW_NO_SIDEBAR, None]:
             raise serializers.ValidationError({"view": "View must be speaker_view or gallery_view or speaker_view_no_sidebar"})
 
-        # You can only reserve additional storage if you're using Kubernetes to launch the bot
-        if value.get("reserve_additional_storage") and os.getenv("LAUNCH_BOT_METHOD") != "kubernetes":
+        # You can only reserve additional storage if the bot's launcher supports it
+        if value.get("reserve_additional_storage") and not primary_launcher().supports_additional_storage:
             raise serializers.ValidationError({"reserve_additional_storage": "Not supported unless using Kubernetes"})
 
         return value
@@ -956,6 +973,16 @@ class ZoomSettingsJSONField(serializers.JSONField):
                 "description": "Number of seconds to wait before activating the silence timeout",
                 "default": 1200,
             },
+            "silence_activate_after_participant_count": {
+                "type": "integer",
+                "description": "Activate the silence timeout once this many participants (excluding bots) are in the meeting at the same time. Silence detection activates when either this or silence_activate_after_seconds is met, whichever comes first. Disabled by default.",
+                "default": None,
+            },
+            "silence_pending_log_after_seconds": {
+                "type": "integer",
+                "description": "Number of seconds of continuous silence after which the bot creates an auto_leave_silence_pending log entry (delivered by the bot_logs.update webhook), ahead of leaving at silence_timeout_seconds. Must be less than silence_timeout_seconds. Disabled by default.",
+                "default": None,
+            },
             "only_participant_in_meeting_timeout_seconds": {
                 "type": "integer",
                 "description": "Number of seconds to wait before leaving if bot becomes the only participant in the meeting because everyone else left.",
@@ -1075,7 +1102,14 @@ class BotChatMessageRequestSerializer(serializers.Serializer):
         help_text="The UUID of the user to send the message to. Required if 'to' is 'specific_user'.",
     )
     to = serializers.ChoiceField(choices=BotChatMessageToOptions.values, help_text="Who to send the message to.", default=BotChatMessageToOptions.EVERYONE)
-    message = serializers.CharField(help_text="The message text to send. Does not support emojis currently. For Microsoft Teams, you can use basic HTML tags to format the message including <p>, <br>, <b>, <i>, and <a>.")
+    message = serializers.CharField(help_text="The message text to send. For Microsoft Teams, you can use basic HTML tags to format the message including <p>, <br>, <b>, <i>, and <a>. Mentions are supported for Zoom Web bots only. To mention a participant, write @{participant_uuid}, using the uuid from the participants endpoint.")
+    thread_id = serializers.CharField(
+        max_length=255,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        help_text="The ID of the thread to reply in, taken from additional_data.thread_id on the chat message object. Only supported for Zoom.",
+    )
 
     def validate(self, data):
         to_value = data.get("to")
@@ -1091,11 +1125,204 @@ class BotChatMessageRequestSerializer(serializers.Serializer):
     def validate_message(self, value):
         if len(value) > 10000:
             raise serializers.ValidationError("Message must be less than 10000 characters")
+        return value
 
-        """Validate that the message only contains characters in the Basic Multilingual Plane (BMP)."""
-        for char in value:
-            if ord(char) > 0xFFFF:
-                raise serializers.ValidationError("Message cannot contain emojis or rare script characters.")
+
+PER_PARTICIPANT_VIDEO_RESOLUTION_CHOICES = ["none", "360p", "720p", "1080p"]
+
+
+@extend_schema_serializer(
+    examples=[
+        OpenApiExample(
+            "Current screenshare frame",
+            value={
+                "screenshare_resolution": "1080p",
+            },
+            description="Capture the current screenshare frame at 1080p. Webcams are not captured.",
+        ),
+        OpenApiExample(
+            "Webcams and screenshare",
+            value={
+                "webcam_resolution": "360p",
+                "screenshare_resolution": "720p",
+            },
+            description="Capture the current frame of every participant's webcam and screenshare",
+        ),
+    ]
+)
+class PerParticipantVideoSnapshotRequestSerializer(serializers.Serializer):
+    webcam_resolution = serializers.ChoiceField(
+        choices=PER_PARTICIPANT_VIDEO_RESOLUTION_CHOICES,
+        default="none",
+        help_text="Resolution for per-participant webcam frames. 'none' skips webcams. JPEG quality is determined by resolution: 360p (quality 70), 720p (quality 60), 1080p (quality 50). Defaults to 'none'.",
+    )
+    screenshare_resolution = serializers.ChoiceField(
+        choices=PER_PARTICIPANT_VIDEO_RESOLUTION_CHOICES,
+        default="360p",
+        help_text="Resolution for per-participant screenshare frames. 'none' skips screenshares. JPEG quality is determined by resolution: 360p (quality 70), 720p (quality 60), 1080p (quality 50). Defaults to '360p'.",
+    )
+
+    def validate(self, data):
+        if data.get("webcam_resolution") == "none" and data.get("screenshare_resolution") == "none":
+            raise serializers.ValidationError("At least one of webcam_resolution or screenshare_resolution must be set to a non-none value.")
+        return data
+
+
+class PerParticipantVideoFrameSerializer(serializers.Serializer):
+    participant_uuid = serializers.CharField(help_text="The UUID of the participant whose video this frame is from")
+    participant_user_uuid = serializers.CharField(allow_null=True, help_text="The user UUID of the participant, if available")
+    participant_name = serializers.CharField(allow_null=True, help_text="The name of the participant, if available")
+    source = serializers.ChoiceField(choices=["webcam", "screenshare"], help_text="Whether the frame is from the participant's webcam or screenshare")
+    frame = serializers.CharField(help_text="The base64-encoded image")
+    format = serializers.CharField(help_text="The image format of the frame. Always 'jpeg'.")
+    width = serializers.IntegerField(help_text="Width of the frame in pixels. The video is letterboxed to fit the requested resolution.")
+    height = serializers.IntegerField(help_text="Height of the frame in pixels")
+    timestamp_ms = serializers.IntegerField(help_text="When the frame was captured, in milliseconds since the Unix epoch")
+
+
+class PerParticipantVideoSnapshotSerializer(serializers.Serializer):
+    frames = PerParticipantVideoFrameSerializer(many=True, help_text="One frame per participant video source that was visible to the bot when the snapshot was taken. Empty if nothing matching the request was visible.")
+
+
+# The exact strings Zoom's emoji picker sends (mostly fully qualified), so a bot's reaction and a participant's
+# land on the same count. Emoji missing from Zoom's emoji data show as a blank reaction, so they aren't listed.
+ALLOWED_CHAT_MESSAGE_REACTION_EMOJIS = (
+    "😂",
+    "❤️",
+    "🤣",
+    "👍",
+    "😭",
+    "🙏",
+    "😘",
+    "🥰",
+    "😍",
+    "😊",
+    "🎉",
+    "😁",
+    "💕",
+    "🥺",
+    "😅",
+    "🔥",
+    "☺️",
+    "🤦",
+    "♥️",
+    "🤷",
+    "🙄",
+    "😆",
+    "🤗",
+    "😉",
+    "🎂",
+    "🤔",
+    "👏",
+    "🙂",
+    "😳",
+    "🥳",
+    "😎",
+    "👌",
+    "💜",
+    "😔",
+    "💪",
+    "✨",
+    "💖",
+    "👀",
+    "😋",
+    "😏",
+    "😢",
+    "👉",
+    "💗",
+    "😩",
+    "💯",
+    "💙",
+    "😃",
+    "✅",
+    "😮",
+    "👎",
+    "🚀",
+    "🙌",
+    "💡",
+    "📈",
+    "🤯",
+    "🧠",
+    "🤝",
+    "💰",
+    "🐐",
+    "⚡",
+    # Status and workflow reactions bots use to show progress on a request
+    "❌",
+    "⏹️",
+    "⏳",
+    "🔄",
+    "⚠️",
+    "🛑",
+    "🚧",
+    "🏁",
+    "📌",
+    "📝",
+    "🔍",
+    "🐛",
+    "🛠️",
+    "🤖",
+    "👋",
+    "🙋",
+    "✋",
+    "🤞",
+    "⭐",
+    "🧐",
+    "😬",
+    "\U0001f575",  # 🕵 without U+FE0F, as Zoom's picker sends it
+    "👆",
+    "👇",
+)
+
+# The only reactions a meeting that limits chat reactions allows
+LIMITED_CHAT_MESSAGE_REACTION_EMOJIS = ("👏", "👍", "😂", "😮", "❤️", "🎉")
+
+
+@extend_schema_serializer(
+    examples=[
+        OpenApiExample(
+            "Add a reaction",
+            value={"message_id": "msg_xxxxxxxxxxxxxxxx", "emoji": "👀"},
+            description="React to a chat message with 👀",
+        ),
+        OpenApiExample(
+            "Remove a reaction",
+            value={"message_id": "msg_xxxxxxxxxxxxxxxx", "emoji": "👀", "action": "remove"},
+            description="Remove the bot's 👀 reaction from a chat message",
+        ),
+    ]
+)
+class BotChatMessageReactionRequestSerializer(serializers.Serializer):
+    message_id = serializers.CharField(
+        max_length=32,
+        help_text="The id of the chat message to react to.",
+    )
+    emoji = serializers.CharField(
+        max_length=100,
+        trim_whitespace=True,
+        help_text="A single Unicode emoji, for example 👀 or ✅.",
+    )
+    action = serializers.ChoiceField(
+        choices=BotChatMessageReactionActions.values,
+        default=BotChatMessageReactionActions.ADD,
+        help_text="Whether to add the reaction or remove a reaction the bot added earlier.",
+    )
+    fallback_emoji = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_null=True,
+        trim_whitespace=True,
+        help_text=f"Zoom only. The reaction to use instead of emoji in meetings that limit chat reactions to {' '.join(LIMITED_CHAT_MESSAGE_REACTION_EMOJIS)}, when emoji isn't one of them. Must be one of those. Pass the same value when removing the reaction, so whichever one the bot put up is removed.",
+    )
+
+    def validate_emoji(self, value):
+        if value not in ALLOWED_CHAT_MESSAGE_REACTION_EMOJIS:
+            raise serializers.ValidationError(f"Unsupported emoji. Must be one of: {' '.join(ALLOWED_CHAT_MESSAGE_REACTION_EMOJIS)}")
+        return value
+
+    def validate_fallback_emoji(self, value):
+        if value is not None and value not in LIMITED_CHAT_MESSAGE_REACTION_EMOJIS:
+            raise serializers.ValidationError(f"Unsupported fallback emoji. Must be one of: {' '.join(LIMITED_CHAT_MESSAGE_REACTION_EMOJIS)}")
         return value
 
 
@@ -1177,13 +1404,13 @@ WEBSOCKET_SETTINGS_SCHEMA = {
                 },
                 "webcam_resolution": {
                     "type": "string",
-                    "enum": ["none", "360p", "720p", "1080p"],
+                    "enum": PER_PARTICIPANT_VIDEO_RESOLUTION_CHOICES,
                     "default": "360p",
                     "description": "Resolution for per-participant webcam video. 'none' disables webcam streaming. Framerate and JPEG quality are determined by resolution: 360p (2fps, quality 70), 720p (1fps, quality 60), 1080p (1fps, quality 50). Defaults to '360p'.",
                 },
                 "screenshare_resolution": {
                     "type": "string",
-                    "enum": ["none", "360p", "720p", "1080p"],
+                    "enum": PER_PARTICIPANT_VIDEO_RESOLUTION_CHOICES,
                     "default": "360p",
                     "description": "Resolution for per-participant screenshare video. 'none' disables screenshare streaming. Framerate and JPEG quality are determined by resolution: 360p (2fps, quality 70), 720p (1fps, quality 60), 1080p (1fps, quality 50). Defaults to '360p'.",
                 },
@@ -1259,7 +1486,7 @@ ROOM_SYNC_SETTINGS_SCHEMA = {
                 },
                 "source_participant": {
                     "type": "object",
-                    "description": "Identifies the LiveKit participant whose audio and video the bot should stream into the meeting. If omitted, no media will be streamed into the meeting. Exactly one of 'identity' or 'publish_on_behalf' must be provided.",
+                    "description": "Identifies the LiveKit participant whose audio and video the bot should stream into the meeting. If omitted, no media will be streamed into the meeting. At least one of 'identity' or 'publish_on_behalf' must be provided. When both are provided, tracks matched by 'publish_on_behalf' are preferred, and tracks matched by 'identity' are streamed whenever no 'publish_on_behalf' track is available.",
                     "properties": {
                         "identity": {
                             "type": "string",
@@ -1267,10 +1494,10 @@ ROOM_SYNC_SETTINGS_SCHEMA = {
                         },
                         "publish_on_behalf": {
                             "type": "string",
-                            "description": "The bot streams tracks from the first participant whose 'lk.publish_on_behalf' attribute equals this value, which is how a LiveKit agent publishes on behalf of another participant.",
+                            "description": "The bot streams tracks from participants whose 'lk.publish_on_behalf' attribute equals this value, which is how a LiveKit agent or avatar publishes on behalf of another participant.",
                         },
                     },
-                    "oneOf": [
+                    "anyOf": [
                         {"required": ["identity"]},
                         {"required": ["publish_on_behalf"]},
                     ],
@@ -1323,6 +1550,9 @@ class CreateAsyncTranscriptionSerializer(serializers.Serializer):
             jsonschema.validate(instance=value, schema=TRANSCRIPTION_SETTINGS_SCHEMA)
         except jsonschema.exceptions.ValidationError as e:
             raise serializers.ValidationError(e.message)
+
+        if "enabled" in value:
+            raise serializers.ValidationError({"transcription_settings": "The enabled field is not applicable to an async transcription request."})
 
         if "meeting_closed_captions" in value:
             raise serializers.ValidationError({"transcription_settings": "Meeting closed captions are not available for async transcription."})
@@ -1563,6 +1793,8 @@ class CreateBotSerializer(BotValidationMixin, serializers.Serializer):
                 value = {"meeting_closed_captions": {}}
             elif meeting_type == MeetingTypes.TEAMS:
                 value = {"meeting_closed_captions": {}}
+            elif meeting_type == MeetingTypes.WEBEX:
+                value = {"meeting_closed_captions": {}}
             else:
                 return None
 
@@ -1685,6 +1917,9 @@ class CreateBotSerializer(BotValidationMixin, serializers.Serializer):
             for key, default_value in defaults.items():
                 if key not in value:
                     value[key] = default_value
+
+        if value and os.getenv("FORCE_GOOGLE_MEET_HUMANIZED_UI_INTERACTION_MODE", "false") == "true":
+            value["ui_interaction_mode"] = "humanized"
 
         return value
 
@@ -1828,6 +2063,9 @@ class CreateBotSerializer(BotValidationMixin, serializers.Serializer):
             # Set default if not provided
             if param not in value:
                 value[param] = default
+
+        if value["silence_pending_log_after_seconds"] is not None and value["silence_pending_log_after_seconds"] >= value["silence_timeout_seconds"]:
+            raise serializers.ValidationError("silence_pending_log_after_seconds must be less than silence_timeout_seconds")
 
         return value
 
@@ -2211,7 +2449,7 @@ class PatchBotSerializer(BotValidationMixin, serializers.Serializer):
     meeting_url = serializers.CharField(help_text="The URL of the meeting to join, e.g. https://zoom.us/j/123?pwd=456", required=False)
     metadata = serializers.JSONField(help_text="JSON object containing metadata to associate with the bot", required=False)
     bot_name = serializers.CharField(help_text="The name of the bot, e.g. 'My Bot'", required=False, allow_blank=False)
-    bot_image = BotImageSerializer(help_text="The image for the bot", required=False, default=None)
+    bot_image = BotImageSerializer(help_text="The image for the bot. Set to null to remove the image.", required=False, allow_null=True)
     recording_settings = RecordingSettingsJSONField(
         help_text="The settings for the bot's recording. The settings specified here will completely replace the existing settings.",
         required=False,

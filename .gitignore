@@ -103,3 +103,4 @@ docker-compose.yaml
 
 # Local recordings and emails (see storage service in dev.docker-compose.yaml)
 local_storage/
+bots/webex_bot_adapter/dev/out/

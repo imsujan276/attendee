@@ -7,6 +7,8 @@ from typing import Dict
 from django.conf import settings
 from kubernetes import client, config
 
+from bots.bot_launchers.bot_runner_pool_launch_counts import record_bot_runner_pool_launch
+
 logger = logging.getLogger(__name__)
 
 
@@ -131,13 +133,21 @@ class BotRunnerPodAssigner:
               launched anywhere else, or it could end up running twice.
         """
         result = self._attempt_to_assign_bot(bot_object_id)
-        if result["assigned"] or result.get("outcome_unknown"):
-            return result
+        if not result["assigned"] and not result.get("outcome_unknown"):
+            logger.info("First assignment attempt failed for bot %s, retrying in 1 second...", bot_object_id)
+            time.sleep(1)
+            result = self._attempt_to_assign_bot(bot_object_id)
 
-        logger.info("First assignment attempt failed for bot %s, retrying in 1 second...", bot_object_id)
-        time.sleep(1)
+        # Every launch is recorded, not just the ones that got a runner: a launch that found the pool
+        # empty is the clearest sign that the pool is too small.
+        if result["assigned"]:
+            record_bot_runner_pool_launch("assigned")
+        elif result.get("outcome_unknown"):
+            record_bot_runner_pool_launch("outcome_unknown")
+        else:
+            record_bot_runner_pool_launch("not_assigned")
 
-        return self._attempt_to_assign_bot(bot_object_id)
+        return result
 
     def _attempt_to_assign_bot(self, bot_object_id: str) -> Dict:
         """

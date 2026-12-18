@@ -1,24 +1,20 @@
 import logging
 import os
-import signal
-import time
 import uuid
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
-from django.db import connection
 from kubernetes import client, config
 
+from bots.bot_launchers.bot_runner_pool_manager import BotRunnerPoolManager
 from bots.bot_pod_creator.bot_pod_creator import BotPodCreator
 
 logger = logging.getLogger(__name__)
 
 
-class Command(BaseCommand):
+class Command(BotRunnerPoolManager):
     help = "Maintains a pool of unassigned bot runner pods"
 
-    def __init__(self):
-        super().__init__()
+    def _connect(self):
         # Initialize kubernetes client
         try:
             config.load_incluster_config()
@@ -33,71 +29,6 @@ class Command(BaseCommand):
             raise ValueError("CUBER_RELEASE_VERSION environment variable is required")
 
         logger.info("Initialized kubernetes client for namespace %s with version %s", self.namespace, self.app_version)
-
-    def add_arguments(self, parser):
-        parser.add_argument(
-            "--interval",
-            type=int,
-            default=60,
-            help="Polling interval in seconds (default: 60)",
-        )
-        parser.add_argument(
-            "--desired-count",
-            type=int,
-            default=None,
-            help="Desired number of unassigned bot runner pods (default: from BOT_RUNNER_POOL_SIZE env var or 5)",
-        )
-
-    # Graceful shutdown flags
-    _keep_running = True
-
-    def _graceful_exit(self, signum, frame):
-        logger.info("Received %s, shutting down after current cycle", signum)
-        self._keep_running = False
-
-    def handle(self, *args, **opts):
-        # Trap SIGINT / SIGTERM so Kubernetes can stop the container cleanly
-        signal.signal(signal.SIGINT, self._graceful_exit)
-        signal.signal(signal.SIGTERM, self._graceful_exit)
-
-        interval = opts["interval"]
-        desired_count = opts["desired_count"] or int(os.getenv("BOT_RUNNER_POOL_SIZE", "5"))
-
-        logger.info(
-            "Bot runner pool manager started, polling every %s seconds, desired pool size: %s",
-            interval,
-            desired_count,
-        )
-
-        while self._keep_running:
-            began = time.monotonic()
-            try:
-                self._maintain_bot_runner_pool(desired_count)
-            except Exception:
-                logger.exception("Bot runner pool maintenance cycle failed")
-            finally:
-                # Close stale connections so the loop never inherits a dead socket
-                connection.close()
-
-            # Sleep the remainder of the interval
-            elapsed = time.monotonic() - began
-            remaining_sleep = max(0, interval - elapsed)
-
-            # Break sleep into smaller chunks to allow for more responsive shutdown
-            sleep_chunk = 1
-            while remaining_sleep > 0 and self._keep_running:
-                chunk_sleep = min(sleep_chunk, remaining_sleep)
-                time.sleep(chunk_sleep)
-                remaining_sleep -= chunk_sleep
-
-            if elapsed > interval:
-                logger.warning(
-                    "Bot runner pool maintenance cycle took %.1fs, which is longer than the interval of %ss",
-                    elapsed,
-                    interval,
-                )
-
-        logger.info("Bot runner pool manager exited")
 
     def _get_unassigned_bot_runner_pods(self):
         """
@@ -177,10 +108,11 @@ class Command(BaseCommand):
             logger.error("Failed to delete pod %s: %s", pod_name, e)
             return False
 
-    def _maintain_bot_runner_pool(self, desired_count: int):
+    def _maintain_bot_runner_pool(self, pool: str, desired_count: int):
         """
-        Ensure there are at least `desired_count` unassigned bot runner pods.
-        Creates new pods if the current count is below the desired count.
+        Ensure there are exactly `desired_count` unassigned bot runner pods.
+        Creates new pods if the current count is below the desired count, and deletes
+        unassigned pods if it is above.
         Also cleans up stale unassigned pods from previous versions.
         """
         # First, clean up stale unassigned pods from previous versions
@@ -208,7 +140,19 @@ class Command(BaseCommand):
             desired_count,
         )
 
-        if current_count >= desired_count:
+        if current_count > desired_count:
+            surplus = current_count - desired_count
+            logger.info("Deleting %s unassigned bot runner pods to shrink to desired pool size", surplus)
+            # Pending pods can't be claimed yet, so give those up first.
+            # The delete precondition on resourceVersion keeps us from deleting a pod that was just claimed.
+            for pod in sorted(unassigned_pods, key=lambda p: p.status.phase != "Pending")[:surplus]:
+                if not self._keep_running:
+                    logger.info("Shutdown requested, stopping pool shrink")
+                    break
+                self._delete_pod_if_unchanged(pod)
+            return
+
+        if current_count == desired_count:
             logger.debug("Pool size is sufficient, no new pods needed")
             return
 

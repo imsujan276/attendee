@@ -197,3 +197,13 @@ The default, `live`, transcribes each utterance during the meeting as described 
 ### Custom Async (Bring Your Own Platform)
 
 For Attendee self-hosters only. Lets you use your own self-hosted transcription service. See the [Custom Async Transcription](https://github.com/attendee-labs/attendee/blob/main/docs/custom_async_transcription.md) page for more details.
+
+### Disabling transcription
+
+To disable transcription, set the `transcription_settings` to:
+
+```json
+{
+    "enabled": false
+}
+```
